@@ -10,9 +10,17 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Install test dependencies
-        run: sudo apt-get update && sudo apt-get install -y openssl python3-yaml
+        run: sudo apt-get update && sudo apt-get install -y openssl python3-yaml jq curl
       - name: Verify installer helpers
         run: /usr/bin/env bash tests/smoke.sh
+      - name: Validate native profile with pinned upstream sing-box
+        run: |
+          source ./install.sh
+          FRESH=1
+          WORK=$(mktemp -d)
+          trap 'rm -rf -- "$WORK"' EXIT
+          download_binary
+          SING_BOX_TEST_BIN="$WORK/sing-box.new" bash tests/smoke.sh
   windows:
     runs-on: windows-latest
     steps:

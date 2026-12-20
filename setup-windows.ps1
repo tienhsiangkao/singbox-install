@@ -8,10 +8,15 @@ param(
     [string[]]$AdditionalPublicKeyFiles = @(),
     [switch]$KeepPasswordAuth,
     [switch]$UpgradeSystem,
+    [ValidatePattern('^(latest|[0-9]+\.[0-9]+\.[0-9]+)$')][string]$Version = '1.14.10',
+    [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$')][string]$NodeName,
+    [switch]$NoBbr,
+    [switch]$TemporaryBbr,
     [switch]$RebootIfRequired
 )
 
 $ErrorActionPreference = 'Stop'
+if ($NoBbr -and $TemporaryBbr) { throw 'Choose at most one BBR option.' }
 $ip = $null
 if (-not [System.Net.IPAddress]::TryParse($Server, [ref]$ip)) {
     throw 'Provide the actual public IPv4 or IPv6 address of your VPS.'
@@ -106,6 +111,10 @@ $installUrl = 'https://raw.githubusercontent.com/tienhsiangkao/singbox-install/m
 $flags = "--address '$Server'"
 if (-not $KeepPasswordAuth) { $flags += ' --lockdown-ssh' }
 if ($UpgradeSystem) { $flags += ' --upgrade-system' }
+$flags += " --version '$Version'"
+if ($NodeName) { $flags += " --node-name '$NodeName'" }
+if ($NoBbr) { $flags += ' --no-bbr' }
+if ($TemporaryBbr) { $flags += ' --temporary-bbr' }
 $remote = 'set -e; command -v curl >/dev/null || { apt-get update && apt-get install -y curl ca-certificates; }; f=$(mktemp /tmp/singbox-install.XXXXXX); trap ''rm -f "$f"'' EXIT; curl -fsSL --proto "=https" --connect-timeout 15 -o "$f" ' + $installUrl + '; grep -Fx "# SINGBOX_INSTALLER_SCHEMA=2" "$f" >/dev/null; bash -n "$f"; bash "$f" ' + $flags
 $remoteCommand = ConvertTo-RemoteCommand $remote
 & ssh @keyOnly $target $remoteCommand
@@ -118,9 +127,12 @@ if ($LASTEXITCODE -ne 0) { throw 'Post-install check failed; use your verified s
 # Store the generated private client profile inside the Windows user profile, not the public repository.
 $profileDir = Join-Path $env:LOCALAPPDATA 'singbox-install\profiles'
 New-Item -ItemType Directory -Force -Path $profileDir | Out-Null
-$profile = Join-Path $profileDir ("singbox-" + ($Server -replace ':','_') + '.yaml')
+$stem = "singbox-" + ($Server -replace ':','_')
+if ($NodeName) { $stem = "$NodeName-$stem" }
+$profile = Join-Path $profileDir ($stem + '.yaml')
+$native = Join-Path $profileDir ($stem + '.json')
 $scpCommon = @('-P', "$SshPort", '-i', $KeyPath, '-o','IdentitiesOnly=yes',
-               '-o','PasswordAuthentication=no','-o','KbdInteractiveAuthentication=no')
+               '-o','PasswordAuthentication=no','-o','KbdInteractiveAuthentication=no','-o','StrictHostKeyChecking=yes')
 $scpHost = $Server
 if ($Server.Contains(':')) { $scpHost = "[$Server]" }
 $remoteProfile = "root@${scpHost}:/etc/sing-box/clash-profile.yaml"
@@ -128,8 +140,12 @@ $remoteProfile = "root@${scpHost}:/etc/sing-box/clash-profile.yaml"
 if ($LASTEXITCODE -ne 0) {
     throw 'Unable to download profile. If the existing HY2 certificate is legacy, deliberately renew it first with --renew-cert. A fresh VPS should have a profile.'
 }
+$remoteNative = "root@${scpHost}:/etc/sing-box/sing-box-client.json"
+& scp @scpCommon $remoteNative $native
+if ($LASTEXITCODE -ne 0) { throw 'Unable to download native sing-box profile.' }
 Write-Host "PRIVATE Clash/Mihomo profile: $profile"
-Write-Host 'Import it into your client; review global TUN routing before enabling. Do not share the profile.'
+Write-Host "PRIVATE sing-box 1.14.x profile: $native"
+Write-Host 'VLESS is the initial selection; HY2 is selectable manually. Review generic TUN routing, close other TUN clients before starting, and do not share the profiles.'
 
 & ssh @keyOnly $target 'test -f /var/run/reboot-required'
 $needsReboot = ($LASTEXITCODE -eq 0)
@@ -161,4 +177,4 @@ if ($needsReboot -and $RebootIfRequired) {
 } elseif ($needsReboot) {
     Write-Warning 'System reboot required. Reboot at a safe time, or rerun with -RebootIfRequired.'
 }
-Write-Host 'Setup complete. Never commit the private keys, server passwords, or generated YAML.'
+Write-Host 'Setup complete. Never commit the private keys, server passwords, or generated YAML/JSON.'

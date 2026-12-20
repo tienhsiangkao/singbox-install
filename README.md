@@ -20,7 +20,7 @@ Get-Content $setup
 
 ```powershell
 Unblock-File $setup
-& $setup -Server YOUR_VPS_IP
+& $setup -Server YOUR_VPS_IP -NodeName MY-NEW-VPS
 ```
 
 If local PowerShell execution policy prevents execution, use a process-scoped
@@ -40,17 +40,53 @@ The bootstrap:
   login in the SSH journal before disabling password authentication.
 - Installs the proxy, upgrades packages on fresh systems, enables automatic
   security updates without unattended reboots, creates firewall rules, and
-  verifies that sing-box and both listeners are running.
+  verifies that sing-box and both listeners are running. Fresh setups use
+  sing-box 1.14.10 unless an explicit stable version is requested.
+- Enables TCP BBR by default on fresh servers if supported by their kernel,
+  and writes boot-time configuration. Existing congestion-control settings
+  are left alone on repeat installs. See the BBR section below.
+- Tests both protocols separately with temporary loopback-only proxy
+  clients and a real HTTPS request (HTTP 204). A listening port alone is
+  not considered a successful setup.
 - Creates a correctly formed self-signed HY2 leaf certificate with a SHA-256
-  pin and a ready-to-import Mihomo/Clash profile with encrypted DNS.
-- Downloads the **private** profile to
-  `%LOCALAPPDATA%\singbox-install\profiles`. Open the file in Clash Verge Rev.
+  pin and two ready-to-import profiles with encrypted DNS:
+  Mihomo/Clash YAML (certificate SHA-256 pin) and native sing-box 1.14.x JSON
+  (public-key SHA-256 pin). Both initially select VLESS; HY2 is available
+  manually.
+- Downloads both **private** profiles to
+  `%LOCALAPPDATA%\singbox-install\profiles`. Import the applicable file into Clash Verge Rev or a compatible sing-box client.
   The generic profile enables TUN and routes non-local traffic through the
   selected node; review its rules before enabling. No service-specific
-  routing or location-change claims are included.
+  routing or location-change claims are included. Close other TUN clients
+  before enabling this generic profile; do not use it as a replacement for
+  your existing application-specific rules without reviewing them.
 
 First-contact host confirmation and a password/passphrase prompt may still
 be necessary. The script intentionally does not guess or store these secrets.
+
+### Naming nodes, selecting the version and controlling BBR
+
+Use a distinct node prefix, for example `-NodeName MY-NEW-VPS`. The
+generated tags end in `-VLESS` and `-HY2`; without a name the address is
+used as the prefix. Labels do not change server credentials. Node selection
+is initially VLESS in both profiles and can be changed manually.
+
+```powershell
+& $setup -Server YOUR_VPS_IP -NodeName MY-NEW-VPS -Version 1.14.10
+# Optional on a fresh VPS: use -NoBbr to leave congestion control unchanged;
+# or -TemporaryBbr for BBR until the next reboot.
+```
+
+BBR is enabled before starting the fresh proxy service. For a supported
+kernel, the installer validates the runtime setting and writes
+`/etc/sysctl.d/99-singbox-bbr.conf` plus
+`/etc/modules-load.d/singbox-bbr.conf` (without replacing pre-existing
+files of those names). Existing sysctl overrides may still take precedence
+after reboot. If BBR is unavailable, the installer reports the fallback
+instead of pretending that it worked. The queue discipline and other TCP
+parameters are not changed. Check after reboot with
+`sysctl net.ipv4.tcp_congestion_control`. BBR can improve TCP throughput on
+some paths, not guarantee bandwidth or repair upstream packet loss.
 
 ### Two computers, without syncing private keys
 
@@ -109,7 +145,11 @@ bash <(curl -fsSL https://raw.githubusercontent.com/tienhsiangkao/singbox-instal
 ```
 
 The installer accepts `--address YOUR_VPS_IP` to avoid automatic public IP
-discovery. Use `--ssh-public-key /path/to/client.pub` to enroll a pre-existing
+discovery. Use `--node-name MY-NEW-VPS` for readable labels, `--version
+1.14.10` for a pinned release (default), or `--version latest` to opt into
+the latest stable release. On fresh installs BBR is enabled with boot
+persistence by default; pass `--no-bbr` or `--temporary-bbr` to change
+that policy. Re-runs do not modify congestion control. Use `--ssh-public-key /path/to/client.pub` to enroll a pre-existing
 **public** key (repeat the option for more PCs). It never creates a client
 private SSH key on the server or silently closes password access.
 
@@ -132,6 +172,7 @@ to import it, or use just its two nodes in your existing profile:
 
 ```powershell
 scp -i "$env:USERPROFILE\.ssh\vps_ed25519" root@YOUR_VPS_IP:/etc/sing-box/clash-profile.yaml .
+scp -i "$env:USERPROFILE\.ssh\vps_ed25519" root@YOUR_VPS_IP:/etc/sing-box/sing-box-client.json .
 ```
 
 The profile contains credentials. Do not share it, commit it, or use it as
@@ -152,7 +193,8 @@ Explicit options:
 
 ```bash
 bash install.sh --upgrade-system      # existing VPS: package upgrades/security timer
-bash install.sh --upgrade-binary      # verified upstream SHA-256 asset digest
+bash install.sh --upgrade-binary      # upgrade to pinned stable version; verified release digest
+bash install.sh --upgrade-binary --version latest # explicitly select newest stable release
 bash install.sh --renew-cert         # replace HY2 cert, keep existing private key/password
 ```
 
@@ -165,7 +207,7 @@ on an untested new profile for your sole administrative connection.
 
 The script backs up the existing config/certificate/binary before explicit
 binary/certificate replacement, validates staged changes, and attempts
-rollback if activation fails. A backup is not a substitute for a provider
+rollback if activation, listener checks or either real protocol check fails. A backup is not a substitute for a provider
 snapshot and console recovery. Keep backups private.
 
 ## Security choices
@@ -179,12 +221,14 @@ snapshot and console recovery. Keep backups private.
 | SSH | Existing public keys retained; password lockdown only after verified key login, with config checks |
 | Firewall | SSH and configured proxy ports; default-deny inbound on fresh VPS; retain existing rules |
 | System updates | Fresh install upgrades packages; security update timers; reboot requires explicit opt-in |
-| Profile | /etc/sing-box/clash-profile.yaml, mode 0600 |
+| Release | Pinned stable 1.14.10; explicit override; SHA-256 asset verification |
+| TCP congestion control | Fresh: BBR if available, boot persistence by default; existing unchanged |
+| Profile | /etc/sing-box/clash-profile.yaml and /etc/sing-box/sing-box-client.json, mode 0600 |
 
-The upstream stable release asset is downloaded via HTTPS and its SHA-256
+The pinned (or explicitly selected) stable release asset is downloaded via HTTPS and its SHA-256
 digest from GitHub's release API is checked. Missing digests are a fatal
 error. This integrity check does not replace reviewing/trusting the upstream
-project. It does not enable BBR or promise a latency improvement.
+project. BBR does not promise a latency or throughput improvement.
 
 ## Diagnostics and maintenance
 
@@ -212,8 +256,14 @@ bash tests/smoke.sh
 ```
 
 Tests use synthetic credentials and a real locally generated certificate to
-validate certificate shape, pin, client profile, Reality public-key
-derivation and the SSH session guard. They do not mutate a real host.
+validate certificate shape, both types of pin, both client profiles, Reality
+public-key derivation, fresh-only BBR policy and the SSH session guard.
+GitHub Actions also downloads and verifies the pinned upstream binary,
+then runs its native config check. These tests do not mutate a real host.
+At deployment time the installer checks each protocol with actual server-local
+HTTPS traffic through an isolated client. This check requires working server
+egress to the chosen HTTPS test endpoint and does not establish client-to-VPS
+path quality.
 End-to-end provisioning, Windows OpenSSH service behavior, and connectivity
 must still be tested on a fresh VPS with console access.
 
